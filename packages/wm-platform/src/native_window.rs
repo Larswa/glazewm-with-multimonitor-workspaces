@@ -178,6 +178,19 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn shadow_borders(&self) -> crate::Result<RectDelta>;
 
+  /// Whether the window belongs to a process that the current process
+  /// can't control because of User Interface Privilege Isolation: the
+  /// process has a higher integrity level, or has UIAccess while the
+  /// current process doesn't.
+  ///
+  /// Returns `true` if the window's process can't be queried, since that
+  /// is only denied for protected and higher privileged processes.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_privileged_over_current_process(&self) -> bool;
+
   /// Whether the window has an owner window.
   ///
   /// # Platform-specific
@@ -392,6 +405,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn shadow_borders(&self) -> crate::Result<RectDelta> {
     self.inner.shadow_borders()
+  }
+
+  fn is_privileged_over_current_process(&self) -> bool {
+    self.inner.is_privileged_over_current_process()
   }
 
   fn has_owner_window(&self) -> bool {
