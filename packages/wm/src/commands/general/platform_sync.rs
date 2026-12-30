@@ -39,6 +39,19 @@ pub fn platform_sync(
     state.pending_sync.clear();
 
     for window in sync_result? {
+      // Positioning also fails for ordinary windows while the secure
+      // desktop is active (UAC prompt, lock screen). Such a failure is
+      // transient, so the window stays managed and is positioned on the
+      // next redraw.
+      #[cfg(target_os = "windows")]
+      if !window.native().is_privileged_over_current_process() {
+        tracing::warn!(
+          "Access denied to window of an unprivileged process, keeping \
+           it managed: {window}"
+        );
+        continue;
+      }
+
       tracing::warn!(
         "Ignoring window that the WM isn't allowed to position: \
          {window}. Windows of elevated processes can only be managed \

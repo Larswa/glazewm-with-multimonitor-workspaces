@@ -5,7 +5,12 @@ use tracing::warn;
 use windows::{
   core::PWSTR,
   Win32::{
-    Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT},
+    Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT},
+    Security::{
+      GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+      TokenIntegrityLevel, TokenUIAccess, TOKEN_MANDATORY_LABEL,
+      TOKEN_QUERY,
+    },
     Graphics::{
       Dwm::{
         DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
@@ -16,7 +21,8 @@ use windows::{
       Gdi::{MonitorFromRect, MONITOR_DEFAULTTONEAREST},
     },
     System::Threading::{
-      OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+      GetCurrentProcess, OpenProcess, OpenProcessToken,
+      QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
       PROCESS_QUERY_LIMITED_INFORMATION,
     },
     UI::{
@@ -172,6 +178,66 @@ fn untranslated_dpi_context(
   }
 }
 
+/// Returns the integrity level (RID of the mandatory label) and the
+/// UIAccess flag of a process's token.
+fn token_privilege(process_handle: HANDLE) -> Option<(u32, bool)> {
+  let mut token = HANDLE::default();
+
+  // SAFETY: `process_handle` is a valid process handle.
+  unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &raw mut token) }
+    .ok()?;
+
+  let result = (|| {
+    // `TOKEN_MANDATORY_LABEL` is followed by its SID in the same buffer.
+    let mut buffer = [0u64; 16];
+    let mut length = 0u32;
+
+    // SAFETY: The buffer is large enough and properly aligned.
+    unsafe {
+      GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buffer.as_mut_ptr().cast()),
+        u32::try_from(std::mem::size_of_val(&buffer)).ok()?,
+        &raw mut length,
+      )
+    }
+    .ok()?;
+
+    // SAFETY: The call above filled the buffer with a
+    // `TOKEN_MANDATORY_LABEL` whose SID points into the buffer.
+    let level = unsafe {
+      let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+      let sid = label.Label.Sid;
+      let count = *GetSidSubAuthorityCount(sid);
+      *GetSidSubAuthority(sid, u32::from(count.checked_sub(1)?))
+    };
+
+    let mut ui_access = 0u32;
+
+    // SAFETY: `ui_access` is a valid `u32` output buffer.
+    unsafe {
+      GetTokenInformation(
+        token,
+        TokenUIAccess,
+        Some((&raw mut ui_access).cast()),
+        4,
+        &raw mut length,
+      )
+    }
+    .ok()?;
+
+    Some((level, ui_access != 0))
+  })();
+
+  // SAFETY: The token was opened above and is not used afterwards.
+  unsafe {
+    let _ = CloseHandle(token);
+  }
+
+  result
+}
+
 /// Platform-specific implementation of [`NativeWindow`].
 #[derive(Clone, Debug)]
 pub(crate) struct NativeWindow {
@@ -240,6 +306,37 @@ impl NativeWindow {
       .ok_or_else(|| {
         crate::Error::Platform("Failed to parse process name.".to_string())
       })
+  }
+
+  /// Implements [`NativeWindow::is_privileged_over_current_process`].
+  pub(crate) fn is_privileged_over_current_process(&self) -> bool {
+    let mut process_id = 0u32;
+    unsafe {
+      GetWindowThreadProcessId(self.hwnd(), Some(&raw mut process_id));
+    }
+
+    let Ok(process_handle) = (unsafe {
+      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id)
+    }) else {
+      return true;
+    };
+
+    let other = token_privilege(process_handle);
+
+    // SAFETY: The handle was opened above and is not used afterwards.
+    unsafe {
+      let _ = CloseHandle(process_handle);
+    }
+
+    // SAFETY: The pseudo handle of the current process needs no closing.
+    let current = token_privilege(unsafe { GetCurrentProcess() });
+
+    match (other, current) {
+      (Some((other_level, other_ui)), Some((current_level, current_ui))) => {
+        other_level > current_level || (other_ui && !current_ui)
+      }
+      _ => true,
+    }
   }
 
   /// Implements [`NativeWindow::frame`].
